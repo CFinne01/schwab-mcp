@@ -1,27 +1,31 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
 import functools
 import inspect
 import logging
 import sys
 import types
 import uuid
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Annotated, Any, Union, cast, get_args, get_origin, get_type_hints
 
-from mcp.server.fastmcp import FastMCP, Context as MCPContext
+from mcp.server.mcpserver import Context as MCPContext, MCPServer
+from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase
 from mcp.types import ToolAnnotations
-from schwab_mcp.context import SchwabContext
-from schwab_mcp.approvals import ApprovalDecision, ApprovalRequest
+from pydantic import ConfigDict, ValidationError
 
+from schwab_mcp.approvals import ApprovalDecision, ApprovalRequest
+from schwab_mcp.context import SchwabContext
 
 logger = logging.getLogger(__name__)
 
 ToolFn = Callable[..., Awaitable[Any]]
 
 _APPROVAL_PROGRESS_INTERVAL = 5.0
+# A looping or misbehaving model must not be able to flood the reviewer.
+MAX_PENDING_APPROVALS = 3
 _APPROVAL_WAIT_MESSAGE = "Waiting for reviewer approval…"
 
 
@@ -89,12 +93,10 @@ def _ensure_schwab_context(func: ToolFn) -> ToolFn:
             if isinstance(value, MCPContext):
                 bound.arguments[name] = SchwabContext.model_construct(
                     _request_context=value.request_context,
-                    _fastmcp=getattr(value, "_fastmcp", None),
+                    _mcp_server=getattr(value, "_mcp_server", None),
                 )
             else:
-                raise TypeError(
-                    f"Argument '{name}' must be an MCP context, got {type(value)!r}"
-                )
+                raise TypeError(f"Argument '{name}' must be an MCP context, got {type(value)!r}")
 
         result = func(*bound.args, **bound.kwargs)
         if inspect.isawaitable(result):
@@ -120,12 +122,62 @@ def _format_argument(value: Any) -> str:
     return text
 
 
+def ensure_approval_capacity(context: SchwabContext, tool_name: str) -> None:
+    """Raise ``PermissionError`` when ``MAX_PENDING_APPROVALS`` are already waiting.
+
+    Tools that consume single-use state before approval (the previewed-order
+    executors) call this first, so a refusal leaves that state usable. With no
+    await between this check and :func:`run_approval`'s own check, the two
+    cannot disagree.
+    """
+    if context.schwab.pending_approvals >= MAX_PENDING_APPROVALS:
+        message = (
+            f"Refusing approval request for tool '{tool_name}': {MAX_PENDING_APPROVALS} approvals are "
+            "already pending. Wait for the reviewer to answer them before requesting another."
+        )
+        logger.warning(message)
+        raise PermissionError(message)
+
+
+async def run_approval(context: SchwabContext, request: ApprovalRequest) -> ApprovalDecision:
+    """Run an approval request through progress reporting and the configured
+    :class:`ApprovalManager`, returning the resulting decision.
+
+    Shared by the automatic write-tool approval wrapping below and by tools
+    that need to build their own :class:`ApprovalRequest` (e.g. to surface
+    resolved state rather than raw call arguments to the reviewer).
+
+    At most ``MAX_PENDING_APPROVALS`` requests may wait on the reviewer at
+    once; a further request raises ``PermissionError`` without reaching the
+    approval backend.
+    """
+    server = context.schwab
+    ensure_approval_capacity(context, request.tool_name)
+
+    server.pending_approvals += 1
+    try:
+        if _has_progress_token(context):
+            await context.report_progress(0, 1, _APPROVAL_WAIT_MESSAGE)
+        keepalive_task = _start_approval_keepalive(context)
+
+        try:
+            decision = await context.approvals.require(request)
+        finally:
+            if keepalive_task is not None:
+                keepalive_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await keepalive_task
+    finally:
+        server.pending_approvals -= 1
+
+    await _report_approval_completion(context, decision)
+    return decision
+
+
 def _wrap_with_approval(func: ToolFn) -> ToolFn:
     signature, ctx_params = _resolve_context_parameters(func)
     if not ctx_params:
-        raise TypeError(
-            f"Write tool '{func.__name__}' must accept a SchwabContext parameter for approval gating."
-        )
+        raise TypeError(f"Write tool '{func.__name__}' must accept a SchwabContext parameter for approval gating.")
 
     @functools.wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -145,22 +197,16 @@ def _wrap_with_approval(func: ToolFn) -> ToolFn:
             if isinstance(value, MCPContext):
                 converted = SchwabContext.model_construct(
                     _request_context=value.request_context,
-                    _fastmcp=getattr(value, "_fastmcp", None),
+                    _mcp_server=getattr(value, "_mcp_server", None),
                 )
                 bound.arguments[name] = converted
                 context = converted
                 continue
 
         if context is None:
-            raise RuntimeError(
-                f"Write tool '{func.__name__}' missing SchwabContext during invocation."
-            )
+            raise RuntimeError(f"Write tool '{func.__name__}' missing SchwabContext during invocation.")
 
-        arguments = {
-            name: _format_argument(arg)
-            for name, arg in bound.arguments.items()
-            if name not in ctx_params
-        }
+        arguments = {name: _format_argument(arg) for name, arg in bound.arguments.items() if name not in ctx_params}
 
         request = ApprovalRequest(
             id=str(uuid.uuid4()),
@@ -170,19 +216,7 @@ def _wrap_with_approval(func: ToolFn) -> ToolFn:
             arguments=arguments,
         )
 
-        if _has_progress_token(context):
-            await context.report_progress(0, 1, _APPROVAL_WAIT_MESSAGE)
-        keepalive_task = _start_approval_keepalive(context)
-
-        try:
-            decision = await context.approvals.require(request)
-        finally:
-            if keepalive_task is not None:
-                keepalive_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await keepalive_task
-
-        await _report_approval_completion(context, decision)
+        decision = await run_approval(context, request)
         logger.info(
             "Approval decision %s for tool '%s' (approval_id=%s, client_id=%s, request_id=%s)",
             decision.value,
@@ -202,7 +236,7 @@ def _wrap_with_approval(func: ToolFn) -> ToolFn:
             if decision is ApprovalDecision.DENIED
             else f"Approval request for tool '{func.__name__}' expired."
         )
-        await context.warning(message)
+        logger.warning(message)
 
         if decision is ApprovalDecision.DENIED:
             raise PermissionError(message)
@@ -243,9 +277,7 @@ def _start_approval_keepalive(context: SchwabContext) -> asyncio.Task[None] | No
     return asyncio.create_task(_keepalive())
 
 
-async def _report_approval_completion(
-    context: SchwabContext, decision: ApprovalDecision
-) -> None:
+async def _report_approval_completion(context: SchwabContext, decision: ApprovalDecision) -> None:
     if not _has_progress_token(context):
         return
 
@@ -262,10 +294,10 @@ async def _report_approval_completion(
 
 def _has_progress_token(context: SchwabContext) -> bool:
     try:
-        progress_token = getattr(context.request_context.meta, "progressToken", None)
+        meta = context.request_context.meta
     except ValueError:
         return False
-    return bool(progress_token)
+    return bool(meta.get("progress_token")) if meta else False
 
 
 def _wrap_result_transform(func: ToolFn, transform: Callable[[Any], Any]) -> ToolFn:
@@ -288,16 +320,67 @@ def _wrap_result_transform(func: ToolFn, transform: Callable[[Any], Any]) -> Too
     return cast(ToolFn, wrapper)
 
 
+def _forbid_unknown_arguments(server: MCPServer, name: str) -> None:
+    """Make the registered tool ``name`` refuse unknown top-level arguments.
+
+    MCPServer builds each tool's argument model with pydantic's default of
+    ignoring extra keys, so a misnamed argument (``stop_loss`` for
+    ``loss_price``) would be dropped and the call would run without it. This
+    swaps in a subclass with ``extra="forbid"``, so such a call is refused
+    before conversion or execution, and advertises the closed schema. The SDK
+    reads ``fn_metadata.arg_model`` on every call, so the swap takes effect at
+    once. Registration fails rather than leaving a tool open if the SDK no
+    longer exposes what this relies on.
+    """
+    tool = server._tool_manager.get_tool(name)
+    if tool is None:
+        raise RuntimeError(f"Tool {name!r} was not registered; cannot close its argument model")
+    base: type[ArgModelBase] = tool.fn_metadata.arg_model
+    closed = cast(
+        type[ArgModelBase],
+        types.new_class(
+            base.__name__,
+            (base,),
+            exec_body=lambda ns: ns.update(__module__=base.__module__, model_config=ConfigDict(extra="forbid")),
+        ),
+    )
+    tool.fn_metadata.arg_model = closed
+    tool.parameters = closed.model_json_schema(by_alias=True)
+
+
+_UNKNOWN_ARGUMENT_PROBE = "schwab_mcp_unknown_argument_probe"
+
+
+def verify_closed_arguments(server: MCPServer) -> None:
+    """Refuse to start if any registered tool accepts unknown top-level arguments.
+
+    Probes each tool's real validator with an unknown key and checks that the
+    published schema says ``additionalProperties: false``. This catches a tool
+    registered around :func:`register_tool` and an SDK change that would make
+    :func:`_forbid_unknown_arguments` silently stop working.
+    """
+    open_tools: list[str] = []
+    for tool in server._tool_manager.list_tools():
+        try:
+            tool.fn_metadata.validate_arguments({_UNKNOWN_ARGUMENT_PROBE: None})
+        except ValidationError as exc:
+            refused = any(error["type"] == "extra_forbidden" for error in exc.errors())
+            if refused and tool.parameters.get("additionalProperties") is False:
+                continue
+        open_tools.append(tool.name)
+    if open_tools:
+        raise RuntimeError(f"Refusing to start: these tools accept unknown arguments: {', '.join(sorted(open_tools))}")
+
+
 def register_tool(
-    server: FastMCP,
+    server: MCPServer,
     func: ToolFn,
     *,
     write: bool = False,
     annotations: ToolAnnotations | None = None,
     result_transform: Callable[[Any], Any] | None = None,
 ) -> None:
-    """Register a Schwab tool using FastMCP's decorator plumbing."""
-
+    """Register a Schwab tool using MCPServer's decorator plumbing."""
     func = _ensure_schwab_context(func)
     if write:
         func = _wrap_with_approval(func)
@@ -308,19 +391,19 @@ def register_tool(
     if tool_annotations is None:
         if write:
             tool_annotations = ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=True,
+                read_only_hint=False,
+                destructive_hint=True,
             )
         else:
             tool_annotations = ToolAnnotations(
-                readOnlyHint=True,
+                read_only_hint=True,
             )
     else:
         update: dict[str, Any] = {}
-        if tool_annotations.readOnlyHint is None:
-            update["readOnlyHint"] = not write
-        if write and tool_annotations.destructiveHint is None:
-            update["destructiveHint"] = True
+        if tool_annotations.read_only_hint is None:
+            update["read_only_hint"] = not write
+        if write and tool_annotations.destructive_hint is None:
+            update["destructive_hint"] = True
         if update:
             tool_annotations = tool_annotations.model_copy(update=update)
 
@@ -329,6 +412,7 @@ def register_tool(
         description=func.__doc__,
         annotations=tool_annotations,
     )(func)
+    _forbid_unknown_arguments(server, func.__name__)
 
 
-__all__ = ["register_tool"]
+__all__ = ["register_tool", "run_approval", "verify_closed_arguments"]

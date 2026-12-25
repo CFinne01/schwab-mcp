@@ -1,6 +1,4 @@
-#
-# Wrappers around schwab.auth to inject our own token manager
-#
+"""Wrappers around schwab.auth to inject the schwab-mcp token manager."""
 
 import logging
 import urllib.parse
@@ -12,7 +10,6 @@ from schwab.client import AsyncClient, Client
 
 from schwab_mcp import tokens
 
-
 DEFAULT_MAX_TOKEN_AGE_SECONDS = 5 * 24 * 60 * 60
 
 if TYPE_CHECKING:
@@ -23,6 +20,10 @@ else:  # pragma: no cover - runtime fallback for multiprocess
 
 
 client_from_access_functions = auth.client_from_access_functions
+
+
+class LoginRequiredError(RuntimeError):
+    """Raised when no usable token exists and the caller cannot run a browser login."""
 
 
 def easy_client(
@@ -38,6 +39,12 @@ def easy_client(
     requested_browser: str | None = None,
     base_url: str = auth.DEFAULT_BASE_URL,
 ) -> AsyncClient | Client:
+    """Return an authenticated Schwab client, reusing a cached token when valid.
+
+    With ``interactive=False`` (server mode) a missing or expired token raises
+    ``LoginRequiredError`` instead of opening a browser and a local callback
+    listener inside a headless process.
+    """
     effective_max_token_age = 0 if max_token_age is None else max_token_age
 
     if effective_max_token_age < 0:
@@ -59,16 +66,19 @@ def easy_client(
         )
         logger.info("Loaded token from %s", token_manager.path)
 
-        if (
-            effective_max_token_age > 0
-            and client.token_age() >= effective_max_token_age
-        ):
+        if effective_max_token_age > 0 and client.token_age() >= effective_max_token_age:
             logger.info("token too old, proactively creating a new one")
             client = None
 
     # Return early on success
     if client is not None:
         return client
+
+    if not interactive:
+        reason = "is older than the maximum token age" if token_manager.exists() else "does not exist"
+        raise LoginRequiredError(
+            f"The Schwab token at {token_manager.path} {reason}. Run 'schwab-mcp auth' to log in again."
+        )
 
     client = client_from_login_flow(
         client_id,
@@ -83,9 +93,7 @@ def easy_client(
         base_url=base_url,
     )
 
-    logger.info(
-        f"Returning client fetched using web browser, writing token to '{token_manager.path}'"
-    )
+    logger.info(f"Returning client fetched using web browser, writing token to '{token_manager.path}'")
 
     return client
 
@@ -102,6 +110,7 @@ def client_from_login_flow(
     requested_browser: str | None = None,
     base_url: str = auth.DEFAULT_BASE_URL,
 ) -> AsyncClient | Client:
+    """Run the browser OAuth flow and return a fresh Schwab client."""
     if callback_timeout is None:
         callback_timeout = 0
 
@@ -140,10 +149,9 @@ def client_from_login_flow(
         try:
             yield
         finally:
-            try:
-                auth.psutil.Process(server.pid).kill()
-            except auth.psutil.NoSuchProcess:
-                pass
+            if server.pid is not None:
+                with auth.contextlib.suppress(auth.psutil.NoSuchProcess):
+                    auth.psutil.Process(server.pid).kill()
 
     with callback_server():
         # Wait until the server successfully starts
@@ -179,9 +187,7 @@ def client_from_login_flow(
 
         if interactive:
             print()
-            print(
-                "***********************************************************************"
-            )
+            print("***********************************************************************")
             print()
             print("This is the browser-assisted login and token creation flow for")
             print("schwab-py. This flow automatically opens the login page on your")
@@ -195,9 +201,7 @@ def client_from_login_flow(
             print("schwab-py has started a server on your machine to receive the OAuth")
             print("redirect using a self-signed SSL certificate. You can ignore that")
             print("warning, but make sure to first check that the URL matches your")
-            print(
-                "callback URL, ignoring URL parameters. As a reminder, your callback URL"
-            )
+            print("callback URL, ignoring URL parameters. As a reminder, your callback URL")
             print("is:")
             print()
             print(">>", callback_url)
@@ -206,19 +210,13 @@ def client_from_login_flow(
             print("https://schwab-py.readthedocs.io/en/latest/auth.html#ssl-errors")
             print()
             print("If you encounter any issues, see here for troubleshooting:")
-            print(
-                "https://schwab-py.readthedocs.io/en/latest/auth.html#troubleshooting"
-            )
-            print(
-                "***********************************************************************"
-            )
+            print("https://schwab-py.readthedocs.io/en/latest/auth.html#troubleshooting")
+            print("***********************************************************************")
             print()
 
-        try:
+        with auth.contextlib.suppress(Exception):
             controller = auth.webbrowser.get(requested_browser)
             controller.open(auth_context.authorization_url)
-        except Exception:
-            pass
 
         # Wait for a response
         now = auth.__TIME_TIME()
@@ -231,7 +229,7 @@ def client_from_login_flow(
                     # XXX: We're detecting a test environment here to avoid an
                     #      infinite sleep. Surely there must be a better way to do
                     #      this...
-                    if auth.__TIME_TIME != auth.time.time:  # pragma: no cover
+                    if auth.time.time != auth.__TIME_TIME:  # pragma: no cover
                         raise ValueError("endless wait requested")
                 else:
                     break

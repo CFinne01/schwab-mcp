@@ -65,5 +65,10 @@ build/
 .pytest_cache/
 .coverage
 htmlcov/
+.mutmut-cache/
+mutants/
 .mypy_cache/
 .ruff_cache/
+
+# deepwork scratch (agent progress files)
+.slim/deepwork/

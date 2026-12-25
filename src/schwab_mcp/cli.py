@@ -1,66 +1,81 @@
-import click
-import sys
-import anyio
+"""Click CLI commands for schwab-mcp: auth, server, save-credentials."""
+
 import os
+import sys
+from collections.abc import Callable
+from typing import Any
+
+import anyio
+import click
 from schwab.client import AsyncClient
 
-from schwab_mcp.server import SchwabMCPServer, send_error_response
-from schwab_mcp import auth as schwab_auth
-from schwab_mcp import tokens
+from schwab_mcp import auth as schwab_auth, tokens
 from schwab_mcp.approvals import (
+    ApprovalManager,
     DiscordApprovalManager,
     DiscordApprovalSettings,
     NoOpApprovalManager,
+    SignalApprovalManager,
+    SignalApprovalSettings,
 )
-
+from schwab_mcp.server import SchwabMCPServer, send_error_response
 
 APP_NAME = "schwab-mcp"
 TOKEN_MAX_AGE_SECONDS = schwab_auth.DEFAULT_MAX_TOKEN_AGE_SECONDS
 
 
+def _common_options(token_path_help: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Add options shared by the authentication and server commands."""
+
+    def apply(function: Callable[..., Any]) -> Callable[..., Any]:
+        """Apply the shared options to a Click command function."""
+        function = click.option(
+            "--base-url",
+            type=str,
+            envvar="SCHWAB_BASE_URL",
+            default="https://api.schwabapi.com",
+            help="Schwab API base URL",
+        )(function)
+        function = click.option(
+            "--callback-url",
+            type=str,
+            envvar="SCHWAB_CALLBACK_URL",
+            default="https://127.0.0.1:8182",
+            help="Schwab callback URL",
+        )(function)
+        function = click.option(
+            "--client-secret",
+            type=str,
+            required=False,
+            default=None,
+            envvar="SCHWAB_CLIENT_SECRET",
+            help="Schwab Client Secret",
+        )(function)
+        function = click.option(
+            "--client-id",
+            type=str,
+            required=False,
+            default=None,
+            envvar="SCHWAB_CLIENT_ID",
+            help="Schwab Client ID",
+        )(function)
+        return click.option(
+            "--token-path",
+            type=str,
+            default=tokens.token_path(APP_NAME),
+            help=token_path_help,
+        )(function)
+
+    return apply
+
+
 @click.group()
 def cli():
     """Schwab Model Context Protocol CLI."""
-    pass
 
 
 @cli.command("auth")
-@click.option(
-    "--token-path",
-    type=str,
-    default=tokens.token_path(APP_NAME),
-    help="Path to save Schwab token file",
-)
-@click.option(
-    "--client-id",
-    type=str,
-    required=False,
-    default=None,
-    envvar="SCHWAB_CLIENT_ID",
-    help="Schwab Client ID",
-)
-@click.option(
-    "--client-secret",
-    type=str,
-    required=False,
-    default=None,
-    envvar="SCHWAB_CLIENT_SECRET",
-    help="Schwab Client Secret",
-)
-@click.option(
-    "--callback-url",
-    type=str,
-    envvar="SCHWAB_CALLBACK_URL",
-    default="https://127.0.0.1:8182",
-    help="Schwab callback URL",
-)
-@click.option(
-    "--base-url",
-    type=str,
-    envvar="SCHWAB_BASE_URL",
-    default="https://api.schwabapi.com",
-    help="Schwab API base URL",
-)
+@_common_options("Path to save Schwab token file")
 def auth(
     token_path: str,
     client_id: str | None,
@@ -70,8 +85,8 @@ def auth(
 ) -> int:
     """Initialize Schwab client authentication."""
     creds = tokens.load_credentials(tokens.credentials_path(APP_NAME))
-    client_id = client_id or creds.get("client_id")
-    client_secret = client_secret or creds.get("client_secret")
+    client_id = client_id or creds.client_id
+    client_secret = client_secret or creds.client_secret
     if not client_id or not client_secret:
         click.echo(
             "Error: client-id and client-secret are required. "
@@ -100,46 +115,96 @@ def auth(
         return 0
     except Exception as e:
         click.echo(f"Authentication failed: {str(e)}", err=True)
-        return 1
+        # Click ignores a command's return value, so exit explicitly.
+        raise SystemExit(1) from e
+
+
+def _select_write_mode(
+    *,
+    jesus_take_the_wheel: bool,
+    discord_token: str | None,
+    discord_channel_id: int | None,
+    approver_values: tuple[str, ...],
+    discord_timeout: int,
+    discord_account_name: tuple[str, ...],
+    signal_api_url: str,
+    signal_account: str | None,
+    signal_approver: tuple[str, ...],
+    signal_timeout: int,
+    signal_account_name: tuple[str, ...],
+) -> tuple[ApprovalManager, bool] | None:
+    """Choose write access and its approval manager from resolved CLI values."""
+    if jesus_take_the_wheel:
+        return NoOpApprovalManager(), True
+
+    discord_requested = any((discord_token, discord_channel_id, approver_values))
+    signal_requested = any((signal_account, signal_approver))
+    if discord_requested and signal_requested:
+        send_error_response(
+            "Configure either Discord or Signal approvals, not both.",
+            code=400,
+            details={"discord": True, "signal": True},
+        )
+        return None
+    if signal_requested:
+        approver_numbers = SignalApprovalManager.authorized_numbers(signal_approver)
+        if not signal_account or not approver_numbers:
+            send_error_response(
+                "Signal approval configuration is required to enable write tools.",
+                code=400,
+                details={
+                    "missing_account": not bool(signal_account),
+                    "missing_approvers": not bool(approver_numbers),
+                },
+            )
+            return None
+        manager = SignalApprovalManager(
+            SignalApprovalSettings(
+                api_url=signal_api_url,
+                account=signal_account,
+                approver_numbers=approver_numbers,
+                timeout_seconds=float(signal_timeout),
+                account_names=SignalApprovalManager.parse_account_names(signal_account_name),
+            )
+        )
+        return manager, True
+    if not discord_requested:
+        return NoOpApprovalManager(), False
+
+    if not discord_token or not discord_channel_id:
+        send_error_response(
+            "Discord approval configuration is required to enable write tools.",
+            code=400,
+            details={
+                "missing_token": not bool(discord_token),
+                "missing_channel_id": not bool(discord_channel_id),
+            },
+        )
+        return None
+
+    approver_ids = DiscordApprovalManager.authorized_user_ids(
+        [int(value) for value in approver_values] if approver_values else None
+    )
+    if not approver_ids:
+        send_error_response(
+            "Discord approver list cannot be empty. Configure at least one reviewer.",
+            code=400,
+            details={"approver_source": "flags_or_env"},
+        )
+        return None
+
+    settings = DiscordApprovalSettings(
+        token=discord_token,
+        channel_id=discord_channel_id,
+        approver_ids=approver_ids,
+        timeout_seconds=float(discord_timeout),
+        account_names=DiscordApprovalManager.parse_account_names(discord_account_name),
+    )
+    return DiscordApprovalManager(settings), True
 
 
 @cli.command("server")
-@click.option(
-    "--token-path",
-    type=str,
-    default=tokens.token_path(APP_NAME),
-    help="Path to Schwab token file",
-)
-@click.option(
-    "--client-id",
-    type=str,
-    required=False,
-    default=None,
-    envvar="SCHWAB_CLIENT_ID",
-    help="Schwab Client ID",
-)
-@click.option(
-    "--client-secret",
-    type=str,
-    required=False,
-    default=None,
-    envvar="SCHWAB_CLIENT_SECRET",
-    help="Schwab Client Secret",
-)
-@click.option(
-    "--callback-url",
-    type=str,
-    envvar="SCHWAB_CALLBACK_URL",
-    default="https://127.0.0.1:8182",
-    help="Schwab callback URL",
-)
-@click.option(
-    "--base-url",
-    type=str,
-    envvar="SCHWAB_BASE_URL",
-    default="https://api.schwabapi.com",
-    help="Schwab API base URL",
-)
+@_common_options("Path to Schwab token file")
 @click.option(
     "--jesus-take-the-wheel",
     default=False,
@@ -179,11 +244,93 @@ def auth(
     help="Seconds to wait for Discord approval before timing out.",
 )
 @click.option(
+    "--discord-account-name",
+    type=str,
+    multiple=True,
+    help=(
+        "Friendly name to display in approval messages for an account, "
+        "keyed by the last 4 chars of its hash. Format: 'last4=Name'. "
+        "Pass multiple times, or set SCHWAB_MCP_DISCORD_ACCOUNT_NAMES to a "
+        "comma-separated value (e.g. 'A1B2=Example Brokerage')."
+    ),
+)
+@click.option(
+    "--signal-api-url",
+    type=str,
+    default="http://127.0.0.1:8080",
+    show_default=True,
+    envvar="SCHWAB_MCP_SIGNAL_API_URL",
+    help=(
+        "Base URL of the local signal-cli REST daemon "
+        "(bbernhard/signal-cli-rest-api). The daemon must run in "
+        "MODE=json-rpc (or json-rpc-native); other modes cannot stream "
+        "replies and would silently consume them."
+    ),
+)
+@click.option(
+    "--signal-account",
+    type=str,
+    envvar="SCHWAB_MCP_SIGNAL_ACCOUNT",
+    help="E.164 number the signal-cli daemon is registered as.",
+)
+@click.option(
+    "--signal-approver",
+    type=str,
+    multiple=True,
+    help=(
+        "E.164 number allowed to approve or deny. Pass multiple times for "
+        "several reviewers, or set SCHWAB_MCP_SIGNAL_APPROVERS to a "
+        "comma-separated list."
+    ),
+)
+@click.option(
+    "--signal-timeout",
+    type=int,
+    default=600,
+    show_default=True,
+    envvar="SCHWAB_MCP_SIGNAL_TIMEOUT",
+    help="Seconds to wait for Signal approval before timing out.",
+)
+@click.option(
+    "--signal-account-name",
+    type=str,
+    multiple=True,
+    help=(
+        "Friendly name to display in approval messages for an account, "
+        "keyed by the last 4 chars of its hash. Format: 'last4=Name'. "
+        "Pass multiple times, or set SCHWAB_MCP_SIGNAL_ACCOUNT_NAMES to a "
+        "comma-separated value (e.g. '5805=Rollover IRA,71F7=Roth IRA')."
+    ),
+)
+@click.option(
     "--json",
     "json_output",
     default=False,
     is_flag=True,
     help="Return JSON payloads from tools instead of Toon-encoded strings.",
+)
+@click.option(
+    "--http",
+    "use_http",
+    default=False,
+    is_flag=True,
+    help="Use streamable-http transport (binds to --host/--port) instead of stdio.",
+)
+@click.option(
+    "--host",
+    type=str,
+    default="127.0.0.1",
+    envvar="MCP_HOST",
+    show_default=True,
+    help="Host interface to bind when using --http (use 0.0.0.0 for gateway).",
+)
+@click.option(
+    "--port",
+    type=int,
+    default=8000,
+    envvar="MCP_PORT",
+    show_default=True,
+    help="TCP port when using --http transport.",
 )
 def server(
     token_path: str,
@@ -196,13 +343,22 @@ def server(
     discord_channel_id: int | None,
     discord_approver: tuple[str, ...],
     discord_timeout: int,
+    discord_account_name: tuple[str, ...],
+    signal_api_url: str,
+    signal_account: str | None,
+    signal_approver: tuple[str, ...],
+    signal_timeout: int,
+    signal_account_name: tuple[str, ...],
     no_technical_tools: bool,
     json_output: bool,
+    use_http: bool,
+    host: str,
+    port: int,
 ) -> int:
     """Run the Schwab MCP server."""
     creds = tokens.load_credentials(tokens.credentials_path(APP_NAME))
-    client_id = client_id or creds.get("client_id")
-    client_secret = client_secret or creds.get("client_secret")
+    client_id = client_id or creds.client_id
+    client_secret = client_secret or creds.client_secret
     if not client_id or not client_secret:
         send_error_response(
             "client-id and client-secret are required. "
@@ -239,6 +395,9 @@ def server(
                 details={"client_type": type(client).__name__},
             )
             return 1
+    except schwab_auth.LoginRequiredError as e:
+        send_error_response(str(e), code=401, details={"token_expired": True})
+        return 1
     except Exception as e:
         send_error_response(
             f"Error initializing Schwab client: {str(e)}",
@@ -264,59 +423,68 @@ def server(
         if not approver_values:
             env_approvers = os.getenv("SCHWAB_MCP_DISCORD_APPROVERS")
             if env_approvers:
-                approver_values = tuple(
-                    value.strip() for value in env_approvers.split(",") if value.strip()
+                approver_values = tuple(value.strip() for value in env_approvers.split(",") if value.strip())
+
+        discord_account_name_values = discord_account_name
+        if not discord_account_name_values:
+            env_discord_names = os.getenv("SCHWAB_MCP_DISCORD_ACCOUNT_NAMES")
+            if env_discord_names:
+                # Preserve spaces in names; the parser splits on commas.
+                discord_account_name_values = (env_discord_names,)
+
+        # Signal env vars are comma-split by hand (not via Click's envvar=):
+        # Click splits multiple=True env values on whitespace, which mangles
+        # comma-separated lists and names containing spaces.
+        signal_approver_values: tuple[str, ...] = signal_approver
+        if not signal_approver_values:
+            env_signal_approvers = os.getenv("SCHWAB_MCP_SIGNAL_APPROVERS")
+            if env_signal_approvers:
+                signal_approver_values = tuple(
+                    value.strip() for value in env_signal_approvers.split(",") if value.strip()
                 )
 
-        discord_requested = any(
+        signal_account_name_values: tuple[str, ...] = signal_account_name
+        if not signal_account_name_values:
+            env_signal_names = os.getenv("SCHWAB_MCP_SIGNAL_ACCOUNT_NAMES")
+            if env_signal_names:
+                # parse_account_names comma-splits each entry itself.
+                signal_account_name_values = (env_signal_names,)
+
+        write_mode = _select_write_mode(
+            jesus_take_the_wheel=jesus_take_the_wheel,
+            discord_token=discord_token,
+            discord_channel_id=discord_channel_id,
+            approver_values=approver_values,
+            discord_timeout=discord_timeout,
+            discord_account_name=discord_account_name_values,
+            signal_api_url=signal_api_url,
+            signal_account=signal_account,
+            signal_approver=signal_approver_values,
+            signal_timeout=signal_timeout,
+            signal_account_name=signal_account_name_values,
+        )
+        if write_mode is None:
+            return 1
+        approval_manager, allow_write = write_mode
+
+        if discord_account_name_values and not isinstance(approval_manager, DiscordApprovalManager):
+            click.echo(
+                "Warning: Discord account names are ignored because Discord approvals are not enabled.", err=True
+            )
+        if signal_account_name_values and not isinstance(approval_manager, SignalApprovalManager):
+            click.echo("Warning: Signal account names are ignored because Signal approvals are not enabled.", err=True)
+
+        backend_configured = any(
             (
                 discord_token,
                 discord_channel_id,
                 approver_values,
+                signal_account,
+                signal_approver_values,
             )
         )
-        allow_write = False
-
-        if jesus_take_the_wheel:
-            approval_manager = NoOpApprovalManager()
-            allow_write = True
-        elif discord_requested:
-            if not discord_token or not discord_channel_id:
-                send_error_response(
-                    "Discord approval configuration is required to enable write tools.",
-                    code=400,
-                    details={
-                        "missing_token": not bool(discord_token),
-                        "missing_channel_id": not bool(discord_channel_id),
-                    },
-                )
-                return 1
-
-            approver_ids = DiscordApprovalManager.authorized_user_ids(
-                [int(value) for value in approver_values] if approver_values else None
-            )
-            if not approver_ids:
-                send_error_response(
-                    "Discord approver list cannot be empty. Configure at least one reviewer.",
-                    code=400,
-                    details={"approver_source": "flags_or_env"},
-                )
-                return 1
-            settings = DiscordApprovalSettings(
-                token=discord_token,
-                channel_id=discord_channel_id,
-                approver_ids=approver_ids,
-                timeout_seconds=float(discord_timeout),
-            )
-            approval_manager = DiscordApprovalManager(settings)
-            allow_write = True
-        else:
-            approval_manager = NoOpApprovalManager()
-
-        if jesus_take_the_wheel and discord_token:
-            click.echo(
-                "Warning: --jesus-take-the-wheel bypasses Discord approvals.", err=True
-            )
+        if jesus_take_the_wheel and backend_configured:
+            click.echo("Warning: --jesus-take-the-wheel bypasses configured approvals.", err=True)
 
         server = SchwabMCPServer(
             APP_NAME,
@@ -326,12 +494,11 @@ def server(
             enable_technical_tools=not no_technical_tools,
             use_json=json_output,
         )
-        anyio.run(server.run, backend="asyncio")
+        transport = "streamable-http" if use_http else "stdio"
+        anyio.run(server.run, transport, host, port, backend="asyncio")
         return 0
     except Exception as e:
-        send_error_response(
-            f"Error running server: {str(e)}", code=500, details={"error": str(e)}
-        )
+        send_error_response(f"Error running server: {str(e)}", code=500, details={"error": str(e)})
         return 1
 
 
@@ -346,6 +513,7 @@ def server(
     "--client-secret",
     type=str,
     prompt="Schwab Client Secret",
+    hide_input=True,
     help="Schwab Client Secret",
 )
 def save_credentials(client_id: str, client_secret: str) -> None:

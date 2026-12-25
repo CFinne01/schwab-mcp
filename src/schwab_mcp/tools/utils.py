@@ -1,8 +1,19 @@
+"""Network call helper, JSON type alias, and Schwab API error type for tool modules."""
+
 from __future__ import annotations
 
-import datetime
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeAlias
+
+_SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
+
+
+def validate_identifier(value: str, name: str) -> str:
+    """Validate an identifier before it can be interpolated into a URL path."""
+    if not isinstance(value, str) or _SAFE_IDENTIFIER.fullmatch(value) is None:
+        raise ValueError(f"{name} must contain only ASCII letters, digits, underscores, and hyphens")
+    return value
 
 
 JSONPrimitive = str | int | float | bool | None
@@ -22,40 +33,7 @@ class SchwabAPIError(Exception):
         url: str,
         body: str,
     ) -> None:
-        super().__init__(
-            f"Schwab API request failed; status={status_code}; url={url}; body={body}"
-        )
-
-
-def parse_date(value: str | datetime.date | None) -> datetime.date | None:
-    """Parse a date from string, date, datetime, or None.
-
-    Args:
-        value: A date string in YYYY-MM-DD format, a date object,
-               a datetime object, or None.
-
-    Returns:
-        A date object, or None if the input was None.
-    """
-    if value is None:
-        return None
-    if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
-        return value
-    if isinstance(value, datetime.datetime):
-        return value.date()
-    return datetime.datetime.strptime(value, "%Y-%m-%d").date()
-
-
-def parse_datetime(value: str | None) -> datetime.datetime | None:
-    """Parse a datetime from an ISO format string or None.
-
-    Args:
-        value: An ISO format datetime string, or None.
-
-    Returns:
-        A datetime object, or None if the input was None.
-    """
-    return datetime.datetime.fromisoformat(value) if value is not None else None
+        super().__init__(f"Schwab API request failed; status={status_code}; url={url}; body={body}")
 
 
 async def call(
@@ -70,15 +48,18 @@ async def call(
     by returning ``(True, payload)``. Returning ``(False, _)`` delegates back to
     the default JSON parsing behavior.
     """
-
     response = await func(*args, **kwargs)
     try:
         response.raise_for_status()
     except Exception as exc:
+        body = response.text
+        if not body:
+            raw = getattr(response, "content", b"")
+            body = raw.decode("utf-8", errors="replace") if raw else f"HTTP {response.status_code}"
         raise SchwabAPIError(
             status_code=response.status_code,
             url=response.url,
-            body=response.text,
+            body=body,
         ) from exc
 
     if response_handler is not None:
@@ -110,6 +91,4 @@ __all__ = [
     "JSONType",
     "SchwabAPIError",
     "ResponseHandler",
-    "parse_date",
-    "parse_datetime",
 ]

@@ -1,3 +1,5 @@
+"""Approval workflow backends for write-tool gating."""
+
 from __future__ import annotations
 
 from schwab_mcp.approvals.base import (
@@ -10,6 +12,10 @@ from schwab_mcp.approvals.discord import (
     DiscordApprovalManager,
     DiscordApprovalSettings,
 )
+from schwab_mcp.approvals.signal import (
+    SignalApprovalManager,
+    SignalApprovalSettings,
+)
 
 __all__ = [
     "ApprovalDecision",
@@ -18,4 +24,6 @@ __all__ = [
     "NoOpApprovalManager",
     "DiscordApprovalManager",
     "DiscordApprovalSettings",
+    "SignalApprovalManager",
+    "SignalApprovalSettings",
 ]

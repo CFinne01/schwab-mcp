@@ -1,47 +1,20 @@
-#
+"""Price history tools for retrieving OHLCV candle data from Schwab."""
 
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from schwab_mcp.context import SchwabContext
+from schwab_mcp.tools._dates import parse_datetime
 from schwab_mcp.tools._registration import register_tool
-from schwab_mcp.tools.utils import JSONType, call, parse_datetime
-
-
-async def _get_price_history(
-    ctx: SchwabContext,
-    method_name: str,
-    symbol: str,
-    start_datetime: str | None,
-    end_datetime: str | None,
-    extended_hours: bool | None,
-    previous_close: bool | None,
-) -> JSONType:
-    """Internal helper to fetch price history using the specified client method."""
-    client = ctx.price_history
-    method = getattr(client, method_name)
-
-    start_dt = parse_datetime(start_datetime)
-    end_dt = parse_datetime(end_datetime)
-
-    return await call(
-        method,
-        symbol,
-        start_datetime=start_dt,
-        end_datetime=end_dt,
-        need_extended_hours_data=extended_hours,
-        need_previous_close=previous_close,
-    )
+from schwab_mcp.tools.utils import JSONType, call
 
 
 async def get_advanced_price_history(
     ctx: SchwabContext,
     symbol: Annotated[str, "Symbol of the security"],
-    period_type: Annotated[
-        str | None, "Period type: DAY, MONTH, YEAR, YEAR_TO_DATE"
-    ] = None,
+    period_type: Annotated[str | None, "Period type: DAY, MONTH, YEAR, YEAR_TO_DATE"] = None,
     period: Annotated[
         str | None,
         (
@@ -57,18 +30,15 @@ async def get_advanced_price_history(
         int | str | None,
         "Number of frequencyType per candle (e.g., 1, 5, 10 for MINUTE). Strings are coerced to int.",
     ] = None,
-    start_datetime: Annotated[
-        str | None, "Start date for history (ISO format, e.g., '2023-01-01T09:30:00')"
-    ] = None,
-    end_datetime: Annotated[
-        str | None, "End date for history (ISO format, e.g., '2023-01-31T16:00:00')"
-    ] = None,
+    start_datetime: Annotated[str | None, "Start date for history (ISO format, e.g., '2023-01-01T09:30:00')"] = None,
+    end_datetime: Annotated[str | None, "End date for history (ISO format, e.g., '2023-01-31T16:00:00')"] = None,
     extended_hours: Annotated[bool | None, "Include extended hours data"] = None,
     previous_close: Annotated[bool | None, "Include previous close data"] = None,
 ) -> JSONType:
-    """
-    Get price history with advanced period/frequency options. Specify period/frequency OR start/end datetimes.
+    """Get price history with advanced period/frequency options. Specify period/frequency OR start/end datetimes.
 
+    For intraday candles use period_type=DAY with frequency_type=MINUTE and
+    frequency 1/5/10/15/30; MINUTE frequency is only valid when period_type=DAY.
     Period type options: DAY, MONTH, YEAR, YEAR_TO_DATE
     Period options (by period_type):
       DAY: ONE_DAY, TWO_DAYS, ..., TEN_DAYS (default)
@@ -88,15 +58,9 @@ async def get_advanced_price_history(
     end_dt = parse_datetime(end_datetime)
 
     # Normalize enum-like strings
-    period_type_enum = (
-        client.PriceHistory.PeriodType[period_type.upper()] if period_type else None
-    )
+    period_type_enum = client.PriceHistory.PeriodType[period_type.upper()] if period_type else None
     period_enum = client.PriceHistory.Period[period.upper()] if period else None
-    frequency_type_enum = (
-        client.PriceHistory.FrequencyType[frequency_type.upper()]
-        if frequency_type
-        else None
-    )
+    frequency_type_enum = client.PriceHistory.FrequencyType[frequency_type.upper()] if frequency_type else None
 
     # Coerce frequency to int if provided as string
     if isinstance(frequency, str):
@@ -116,212 +80,16 @@ async def get_advanced_price_history(
     )
 
 
-async def get_price_history_every_minute(
-    ctx: SchwabContext,
-    symbol: Annotated[str, "Symbol of the security"],
-    start_datetime: Annotated[
-        str | None, "Start date for history (ISO format, e.g., '2023-01-01T09:30:00')"
-    ] = None,
-    end_datetime: Annotated[
-        str | None, "End date for history (ISO format, e.g., '2023-01-01T16:00:00')"
-    ] = None,
-    extended_hours: Annotated[bool | None, "Include extended hours data"] = None,
-    previous_close: Annotated[bool | None, "Include previous close data"] = None,
-) -> JSONType:
-    """
-    Get OHLCV price history per minute. For detailed intraday analysis. Max 48 days history. Dates ISO format.
-    """
-    return await _get_price_history(
-        ctx,
-        "get_price_history_every_minute",
-        symbol,
-        start_datetime,
-        end_datetime,
-        extended_hours,
-        previous_close,
-    )
-
-
-async def get_price_history_every_five_minutes(
-    ctx: SchwabContext,
-    symbol: Annotated[str, "Symbol of the security"],
-    start_datetime: Annotated[
-        str | None, "Start date for history (ISO format, e.g., '2023-01-01T09:30:00')"
-    ] = None,
-    end_datetime: Annotated[
-        str | None, "End date for history (ISO format, e.g., '2023-01-01T16:00:00')"
-    ] = None,
-    extended_hours: Annotated[bool | None, "Include extended hours data"] = None,
-    previous_close: Annotated[bool | None, "Include previous close data"] = None,
-) -> JSONType:
-    """
-    Get OHLCV price history per 5 minutes. Balance between detail and noise. Approx. 9 months history. Dates ISO format.
-    """
-    return await _get_price_history(
-        ctx,
-        "get_price_history_every_five_minutes",
-        symbol,
-        start_datetime,
-        end_datetime,
-        extended_hours,
-        previous_close,
-    )
-
-
-async def get_price_history_every_ten_minutes(
-    ctx: SchwabContext,
-    symbol: Annotated[str, "Symbol of the security"],
-    start_datetime: Annotated[
-        str | None, "Start date for history (ISO format, e.g., '2023-01-01T09:30:00')"
-    ] = None,
-    end_datetime: Annotated[
-        str | None, "End date for history (ISO format, e.g., '2023-01-01T16:00:00')"
-    ] = None,
-    extended_hours: Annotated[bool | None, "Include extended hours data"] = None,
-    previous_close: Annotated[bool | None, "Include previous close data"] = None,
-) -> JSONType:
-    """
-    Get OHLCV price history per 10 minutes. Good for intraday trends/levels. Approx. 9 months history. Dates ISO format.
-    """
-    return await _get_price_history(
-        ctx,
-        "get_price_history_every_ten_minutes",
-        symbol,
-        start_datetime,
-        end_datetime,
-        extended_hours,
-        previous_close,
-    )
-
-
-async def get_price_history_every_fifteen_minutes(
-    ctx: SchwabContext,
-    symbol: Annotated[str, "Symbol of the security"],
-    start_datetime: Annotated[
-        str | None, "Start date for history (ISO format, e.g., '2023-01-01T09:30:00')"
-    ] = None,
-    end_datetime: Annotated[
-        str | None, "End date for history (ISO format, e.g., '2023-01-01T16:00:00')"
-    ] = None,
-    extended_hours: Annotated[bool | None, "Include extended hours data"] = None,
-    previous_close: Annotated[bool | None, "Include previous close data"] = None,
-) -> JSONType:
-    """
-    Get OHLCV price history per 15 minutes. Shows significant intraday moves, filters noise. Approx. 9 months history. Dates ISO format.
-    """
-    return await _get_price_history(
-        ctx,
-        "get_price_history_every_fifteen_minutes",
-        symbol,
-        start_datetime,
-        end_datetime,
-        extended_hours,
-        previous_close,
-    )
-
-
-async def get_price_history_every_thirty_minutes(
-    ctx: SchwabContext,
-    symbol: Annotated[str, "Symbol of the security"],
-    start_datetime: Annotated[
-        str | None, "Start date for history (ISO format, e.g., '2023-01-01T09:30:00')"
-    ] = None,
-    end_datetime: Annotated[
-        str | None, "End date for history (ISO format, e.g., '2023-01-01T16:00:00')"
-    ] = None,
-    extended_hours: Annotated[bool | None, "Include extended hours data"] = None,
-    previous_close: Annotated[bool | None, "Include previous close data"] = None,
-) -> JSONType:
-    """
-    Get OHLCV price history per 30 minutes. For broader intraday trends, filters noise. Approx. 9 months history. Dates ISO format.
-    """
-    return await _get_price_history(
-        ctx,
-        "get_price_history_every_thirty_minutes",
-        symbol,
-        start_datetime,
-        end_datetime,
-        extended_hours,
-        previous_close,
-    )
-
-
-async def get_price_history_every_day(
-    ctx: SchwabContext,
-    symbol: Annotated[str, "Symbol of the security to fetch price history for"],
-    start_datetime: Annotated[
-        str | None,
-        "Start date for history (ISO format, e.g., '2023-01-01T00:00:00')",
-    ] = None,
-    end_datetime: Annotated[
-        str | None,
-        "End date for history (ISO format, e.g., '2023-12-31T23:59:59')",
-    ] = None,
-    extended_hours: Annotated[
-        bool | None, "Include pre-market and after-hours trading data"
-    ] = None,
-    previous_close: Annotated[
-        bool | None, "Include the previous market day's closing price"
-    ] = None,
-) -> JSONType:
-    """
-    Get daily OHLCV price history. For medium/long-term analysis. Extensive history (back to 1985 possible). Dates ISO format.
-    """
-    return await _get_price_history(
-        ctx,
-        "get_price_history_every_day",
-        symbol,
-        start_datetime,
-        end_datetime,
-        extended_hours,
-        previous_close,
-    )
-
-
-async def get_price_history_every_week(
-    ctx: SchwabContext,
-    symbol: Annotated[str, "Symbol of the security"],
-    start_datetime: Annotated[
-        str | None, "Start date for history (ISO format, e.g., '2023-01-01T00:00:00')"
-    ] = None,
-    end_datetime: Annotated[
-        str | None, "End date for history (ISO format, e.g., '2023-12-31T23:59:59')"
-    ] = None,
-    extended_hours: Annotated[bool | None, "Include extended hours data"] = None,
-    previous_close: Annotated[bool | None, "Include previous close data"] = None,
-) -> JSONType:
-    """
-    Get weekly OHLCV price history. For long-term analysis, major cycles. Extensive history (back to 1985 possible). Dates ISO format.
-    """
-    return await _get_price_history(
-        ctx,
-        "get_price_history_every_week",
-        symbol,
-        start_datetime,
-        end_datetime,
-        extended_hours,
-        previous_close,
-    )
-
-
-_READ_ONLY_TOOLS = (
-    get_advanced_price_history,
-    get_price_history_every_minute,
-    get_price_history_every_five_minutes,
-    get_price_history_every_ten_minutes,
-    get_price_history_every_fifteen_minutes,
-    get_price_history_every_thirty_minutes,
-    get_price_history_every_day,
-    get_price_history_every_week,
-)
+_READ_ONLY_TOOLS = (get_advanced_price_history,)
 
 
 def register(
-    server: FastMCP,
+    server: MCPServer,
     *,
     allow_write: bool,
     result_transform: Callable[[Any], Any] | None = None,
 ) -> None:
+    """Register price history tools with the MCP server."""
     _ = allow_write
     for func in _READ_ONLY_TOOLS:
         register_tool(server, func, result_transform=result_transform)

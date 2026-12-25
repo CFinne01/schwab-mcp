@@ -15,6 +15,8 @@ src/schwab_mcp/
     __init__.py       # register_tools() aggregator
     _registration.py  # register_tool(), approval wrapping
     _protocols.py     # Protocol classes for typed client facades
+    _dates.py         # parse_date(), parse_datetime() helpers
+    normalize.py      # strip_noise() result-payload transform
     utils.py          # call() helper, SchwabAPIError, JSONType
     tools.py          # get_datetime, get_market_hours, get_movers
     account.py        # Account and preferences tools
@@ -114,7 +116,7 @@ async def get_movers(
 - Functions/methods: `snake_case`
 - Constants: `UPPER_SNAKE_CASE`
 - Private helpers: prefix with `_` (e.g., `_build_equity_order_spec`)
-- Tool functions: match Schwab API naming (e.g., `get_market_hours`, `place_equity_order`)
+- Tool functions: match Schwab API naming (e.g., `get_market_hours`, `preview_equity_order`)
 
 ### Error Handling
 - Use `SchwabAPIError` for API failures (defined in `tools/utils.py`)
@@ -234,3 +236,18 @@ causing oversized responses that exceeded context limits.
 Default from_date to today and to_date to today + 60 days when both
 are omitted. This matches typical option trading horizons.
 ```
+
+## Repository Map
+
+A full codemap is available at `codemap.md` in the project root.
+
+Before working on any task, read `codemap.md` to understand:
+- Project architecture and entry points
+- Directory responsibilities and design patterns
+- Data flow and integration points between modules
+
+For deep work on a specific folder, also read that folder's `codemap.md`.
+
+When changing source code, update the relevant `codemap.md` files if the
+change alters module responsibilities, entry points, control flow,
+integration points, or directory structure.

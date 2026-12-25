@@ -1,9 +1,11 @@
+"""Shared helpers for technical indicator computation and price-frame fetching."""
+
 from __future__ import annotations
 
 import datetime as _dt
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from collections.abc import Callable
-from typing import Annotated, Any, Iterable, Mapping, TypeAlias, cast
+from typing import Annotated, Any, Final, Literal, TypeAlias, cast
 
 import pandas as pd
 
@@ -27,6 +29,7 @@ __all__ = [
     "StartTime",
     "EndTime",
     "Points",
+    "DEFAULT_POINTS",
 ]
 
 Symbol: TypeAlias = Annotated[str, "Symbol of the security"]
@@ -49,11 +52,16 @@ EndTime: TypeAlias = Annotated[
     "Optional ISO-8601 timestamp for the final candle (defaults to now in UTC).",
 ]
 
+DEFAULT_POINTS: Final[int] = 3
+
 Points: TypeAlias = Annotated[
     int | None,
     (
-        "Limit the number of indicator values returned. Defaults to the primary "
-        "length parameter. Use a larger number to inspect more history."
+        "Number of rows to return (not the calculation window). "
+        f"When omitted, defaults to up to {DEFAULT_POINTS} most-recent rows "
+        "(fewer if less data is available). "
+        "Pass points=1 for a cheap latest-value read. "
+        "A larger length does NOT by itself increase the number of returned rows."
     ),
 ]
 
@@ -98,14 +106,10 @@ _INTERVAL_CONFIGS: dict[str, _IntervalConfig] = {
 
 def normalize_interval(value: str) -> str:
     """Return canonical short form (e.g., 1d, 15m) for the supplied interval."""
-
     normalized = value.strip().lower()
     if normalized in _INTERVAL_CONFIGS:
         return normalized
-    raise ValueError(
-        f"Unsupported interval '{value}'. "
-        f"Choose from: {', '.join(sorted(_INTERVAL_CONFIGS))}"
-    )
+    raise ValueError(f"Unsupported interval '{value}'. Choose from: {', '.join(sorted(_INTERVAL_CONFIGS))}")
 
 
 def _add_utc_timezone(value: _dt.datetime) -> _dt.datetime:
@@ -122,9 +126,7 @@ def _parse_timestamp(value: str | _dt.datetime | None) -> _dt.datetime | None:
     return _add_utc_timezone(_dt.datetime.fromisoformat(value))
 
 
-def _default_start(
-    *, end: _dt.datetime, interval: _IntervalConfig, bars: int | None
-) -> _dt.datetime | None:
+def _default_start(*, end: _dt.datetime, interval: _IntervalConfig, bars: int | None) -> _dt.datetime | None:
     if bars is None or bars <= 0:
         return None
     return end - (interval.bar_size * bars)
@@ -136,37 +138,137 @@ def _candles_to_dataframe(candles: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
         return frame
 
     if "datetime" in frame.columns:
-        frame["datetime"] = pd.to_datetime(
-            frame["datetime"], unit="ms", utc=True, errors="coerce"
-        )
+        frame["datetime"] = pd.to_datetime(frame["datetime"], unit="ms", utc=True, errors="coerce")
         frame = frame.dropna(subset=["datetime"]).set_index("datetime")
 
-    numeric_columns = [
-        column
-        for column in ("open", "high", "low", "close", "volume")
-        if column in frame.columns
-    ]
+    numeric_columns = [column for column in ("open", "high", "low", "close", "volume") if column in frame.columns]
     if numeric_columns:
-        frame[numeric_columns] = frame[numeric_columns].apply(
-            pd.to_numeric, errors="coerce"
-        )
+        frame[numeric_columns] = frame[numeric_columns].apply(pd.to_numeric, errors="coerce")
 
     return frame.sort_index().dropna(how="all")
 
 
 def ensure_columns(frame: pd.DataFrame, columns: Iterable[str]) -> None:
+    """Raise ValueError if any of *columns* are absent from *frame*."""
     missing = [column for column in columns if column not in frame.columns]
     if missing:
-        raise ValueError(
-            "Price history missing required columns: " + ", ".join(sorted(missing))
-        )
+        raise ValueError("Price history missing required columns: " + ", ".join(sorted(missing)))
 
 
 def compute_window(length: int, *, multiplier: int = 3, min_padding: int = 20) -> int:
+    """Return the number of bars needed to warm up an indicator of the given *length*."""
     return max(length * multiplier, length + min_padding)
 
 
 IndicatorFn = Callable[[pd.DataFrame], pd.Series | pd.DataFrame | None]
+_IndicatorOutput: TypeAlias = Literal["series", "frame"]
+
+
+def _validate_indicator_input(
+    frame: pd.DataFrame,
+    required_columns: tuple[str, ...],
+) -> None:
+    """Validate the price data required by an indicator calculation."""
+    if required_columns:
+        ensure_columns(frame, required_columns)
+    if frame.empty:
+        raise ValueError("No price data returned for the requested inputs.")
+
+
+def _require_indicator_result(
+    result: pd.Series | pd.DataFrame | None,
+    indicator_name: str,
+) -> pd.Series | pd.DataFrame:
+    """Return an indicator result or raise when the calculation returned nothing."""
+    if result is None:
+        raise RuntimeError(f"pandas_ta_classic.{indicator_name} returned no values.")
+    return result
+
+
+def _serialize_series_result(
+    result: pd.Series | pd.DataFrame,
+    indicator_name: str,
+    limit: int,
+    value_key: str | None,
+) -> list[dict[str, Any]]:
+    """Validate and serialize a single-series indicator result."""
+    if isinstance(result, pd.DataFrame):
+        raise TypeError(f"Expected Series from {indicator_name}, got DataFrame. Use compute_frame_indicator instead.")
+    result = result.dropna()
+    if result.empty:
+        raise ValueError(f"Not enough price history to compute {indicator_name}.")
+    return series_to_json(result, limit=limit, value_key=value_key)
+
+
+def _serialize_frame_result(
+    result: pd.Series | pd.DataFrame,
+    indicator_name: str,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Validate and serialize a multi-column indicator result."""
+    if isinstance(result, pd.Series):
+        raise TypeError(f"Expected DataFrame from {indicator_name}, got Series. Use compute_series_indicator instead.")
+    result = result.dropna(how="all")
+    if result.empty:
+        raise ValueError(f"Not enough price history to compute {indicator_name}.")
+    return frame_to_json(result, limit=limit)
+
+
+def _serialize_indicator_result(
+    result: pd.Series | pd.DataFrame,
+    indicator_name: str,
+    output: _IndicatorOutput,
+    limit: int,
+    value_key: str | None,
+) -> list[dict[str, Any]]:
+    """Serialize an indicator result according to its declared output type."""
+    if output == "series":
+        return _serialize_series_result(result, indicator_name, limit, value_key)
+    return _serialize_frame_result(result, indicator_name, limit)
+
+
+def _build_indicator_response(
+    metadata: Mapping[str, Any],
+    values: list[dict[str, Any]],
+    extra_metadata: dict[str, Any] | None,
+) -> JSONType:
+    """Build the common response payload for an indicator calculation."""
+    response: dict[str, Any] = {
+        "symbol": metadata["symbol"],
+        "interval": metadata["interval"],
+        "start": metadata["start"],
+        "end": metadata["end"],
+        "values": values,
+        "candles": metadata["candles_returned"],
+    }
+    if extra_metadata:
+        response.update(extra_metadata)
+    return response
+
+
+async def _compute_indicator(
+    ctx: SchwabContext,
+    symbol: str,
+    *,
+    indicator_fn: IndicatorFn,
+    indicator_name: str,
+    interval: str,
+    start: str | None,
+    end: str | None,
+    bars: int,
+    points: int | None,
+    output: _IndicatorOutput,
+    value_key: str | None = None,
+    required_columns: tuple[str, ...] = ("close",),
+    extra_metadata: dict[str, Any] | None = None,
+) -> JSONType:
+    """Fetch price history, compute an indicator, and serialize its values."""
+    frame, metadata = await fetch_price_frame(ctx, symbol, interval=interval, start=start, end=end, bars=bars)
+    _validate_indicator_input(frame, required_columns)
+    result = _require_indicator_result(indicator_fn(frame), indicator_name)
+    limit = points if points is not None else DEFAULT_POINTS
+    values = _serialize_indicator_result(result, indicator_name, output, limit, value_key)
+    return _build_indicator_response(metadata, values, extra_metadata)
 
 
 async def compute_series_indicator(
@@ -180,52 +282,26 @@ async def compute_series_indicator(
     end: str | None,
     bars: int,
     points: int | None,
-    default_points: int,
     value_key: str,
     required_columns: tuple[str, ...] = ("close",),
     extra_metadata: dict[str, Any] | None = None,
 ) -> JSONType:
-    frame, metadata = await fetch_price_frame(
-        ctx, symbol, interval=interval, start=start, end=end, bars=bars
-    )
-
-    if required_columns:
-        ensure_columns(frame, required_columns)
-
-    if frame.empty:
-        raise ValueError("No price data returned for the requested inputs.")
-
-    result = indicator_fn(frame)
-    if result is None:
-        raise RuntimeError(f"pandas_ta_classic.{indicator_name} returned no values.")
-
-    if isinstance(result, pd.DataFrame):
-        raise TypeError(
-            f"Expected Series from {indicator_name}, got DataFrame. "
-            "Use compute_frame_indicator instead."
-        )
-
-    result = result.dropna()
-    if result.empty:
-        raise ValueError(f"Not enough price history to compute {indicator_name}.")
-
-    values = series_to_json(
-        result,
-        limit=points if points is not None else default_points,
+    """Fetch price history for *symbol* and compute a single-series indicator."""
+    return await _compute_indicator(
+        ctx,
+        symbol,
+        indicator_fn=indicator_fn,
+        indicator_name=indicator_name,
+        interval=interval,
+        start=start,
+        end=end,
+        bars=bars,
+        points=points,
+        output="series",
         value_key=value_key,
+        required_columns=required_columns,
+        extra_metadata=extra_metadata,
     )
-
-    response: dict[str, Any] = {
-        "symbol": metadata["symbol"],
-        "interval": metadata["interval"],
-        "start": metadata["start"],
-        "end": metadata["end"],
-        "values": values,
-        "candles": metadata["candles_returned"],
-    }
-    if extra_metadata:
-        response.update(extra_metadata)
-    return response
 
 
 async def compute_frame_indicator(
@@ -239,50 +315,24 @@ async def compute_frame_indicator(
     end: str | None,
     bars: int,
     points: int | None,
-    default_points: int,
     required_columns: tuple[str, ...] = ("close",),
     extra_metadata: dict[str, Any] | None = None,
 ) -> JSONType:
-    frame, metadata = await fetch_price_frame(
-        ctx, symbol, interval=interval, start=start, end=end, bars=bars
+    """Fetch price history for *symbol* and compute a multi-column indicator."""
+    return await _compute_indicator(
+        ctx,
+        symbol,
+        indicator_fn=indicator_fn,
+        indicator_name=indicator_name,
+        interval=interval,
+        start=start,
+        end=end,
+        bars=bars,
+        points=points,
+        output="frame",
+        required_columns=required_columns,
+        extra_metadata=extra_metadata,
     )
-
-    if required_columns:
-        ensure_columns(frame, required_columns)
-
-    if frame.empty:
-        raise ValueError("No price data returned for the requested inputs.")
-
-    result = indicator_fn(frame)
-    if result is None:
-        raise RuntimeError(f"pandas_ta_classic.{indicator_name} returned no values.")
-
-    if isinstance(result, pd.Series):
-        raise TypeError(
-            f"Expected DataFrame from {indicator_name}, got Series. "
-            "Use compute_series_indicator instead."
-        )
-
-    result = result.dropna(how="all")
-    if result.empty:
-        raise ValueError(f"Not enough price history to compute {indicator_name}.")
-
-    values = frame_to_json(
-        result,
-        limit=points if points is not None else default_points,
-    )
-
-    response: dict[str, Any] = {
-        "symbol": metadata["symbol"],
-        "interval": metadata["interval"],
-        "start": metadata["start"],
-        "end": metadata["end"],
-        "values": values,
-        "candles": metadata["candles_returned"],
-    }
-    if extra_metadata:
-        response.update(extra_metadata)
-    return response
 
 
 async def fetch_price_frame(
@@ -299,9 +349,7 @@ async def fetch_price_frame(
     config = _INTERVAL_CONFIGS[interval_key]
 
     end_dt = _parse_timestamp(end) or _dt.datetime.now(tz=_dt.timezone.utc)
-    start_dt = _parse_timestamp(start) or _default_start(
-        end=end_dt, interval=config, bars=bars
-    )
+    start_dt = _parse_timestamp(start) or _default_start(end=end_dt, interval=config, bars=bars)
 
     fetcher = getattr(ctx.price_history, config.method_name)
     response: JSONType = await call(
@@ -337,7 +385,6 @@ def series_to_json(
     value_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """Convert a pandas Series indexed by timestamps into JSON serializable rows."""
-
     if series.empty:
         return []
 
@@ -354,11 +401,11 @@ def series_to_json(
     values = series.to_numpy()
 
     rows: list[dict[str, Any]] = []
-    for timestamp, value in zip(index, values):
+    for timestamp, value in zip(index, values, strict=True):
         if pd.isna(timestamp) or pd.isna(value):
             continue
 
-        rows.append({"timestamp": timestamp.isoformat(), value_key: float(value)})
+        rows.append({"timestamp": timestamp.isoformat(), value_key: round(float(value), 6)})
 
     return rows
 
@@ -369,7 +416,6 @@ def frame_to_json(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Convert a pandas DataFrame indexed by timestamps into JSON rows."""
-
     if frame.empty:
         return []
 
@@ -383,12 +429,8 @@ def frame_to_json(
 
     index = _normalize_index(numeric.index)
     rows: list[dict[str, Any]] = []
-    for timestamp, (_, row) in zip(index, numeric.iterrows()):
-        valid_items = {
-            str(column): float(value)
-            for column, value in row.items()
-            if pd.notna(value)
-        }
+    for timestamp, (_, row) in zip(index, numeric.iterrows(), strict=True):
+        valid_items = {str(column): round(float(value), 6) for column, value in row.items() if pd.notna(value)}
         if not valid_items:
             continue
         rows.append({"timestamp": timestamp.isoformat(), **valid_items})

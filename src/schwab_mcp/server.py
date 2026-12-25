@@ -1,20 +1,23 @@
+"""MCPServer server setup and lifecycle management for schwab-mcp."""
+
 from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from typing import Any, AsyncContextManager, Callable, Optional
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import Any
 
 import mcp.types as types
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from schwab.client import AsyncClient
 
-from schwab_mcp.tools import register_tools
-from schwab_mcp.resources import register_resources
-from schwab_mcp.context import SchwabServerContext
 from schwab_mcp.approvals import ApprovalManager
-
+from schwab_mcp.context import SchwabServerContext
+from schwab_mcp.resources import register_resources
+from schwab_mcp.tools import register_tools
+from schwab_mcp.tools._registration import verify_closed_arguments
+from schwab_mcp.tools.normalize import strip_noise
 
 logger = logging.getLogger(__name__)
 
@@ -22,11 +25,15 @@ logger = logging.getLogger(__name__)
 def _client_lifespan(
     client: AsyncClient,
     approval_manager: ApprovalManager,
-) -> Callable[[FastMCP], AsyncContextManager[SchwabServerContext]]:
-    """Create a FastMCP lifespan context that exposes the Schwab async client."""
+) -> Callable[[MCPServer], AbstractAsyncContextManager[SchwabServerContext]]:
+    """Create an MCPServer lifespan context that exposes the Schwab async client."""
 
     @asynccontextmanager
-    async def lifespan(_: FastMCP) -> AsyncGenerator[SchwabServerContext, None]:
+    async def lifespan(_: MCPServer) -> AsyncGenerator[SchwabServerContext, None]:
+        # Streamable-HTTP may enter/exit this lifespan per MCP session. The
+        # AsyncClient is process-scoped (created once in CLI); closing it here
+        # kills every subsequent session ("Cannot send a request, as the client
+        # has been closed"). Leave session teardown to process exit.
         await approval_manager.start()
         context = SchwabServerContext(client=client, approval_manager=approval_manager)
         try:
@@ -36,18 +43,12 @@ def _client_lifespan(
                 await approval_manager.stop()
             except Exception:
                 logger.exception("Failed to shut down approval manager cleanly.")
-            try:
-                await client.close_async_session()
-            except Exception:
-                logger.exception(
-                    "Failed to close Schwab async client session during shutdown."
-                )
 
     return lifespan
 
 
 class SchwabMCPServer:
-    """Schwab Model Context Protocol server backed by FastMCP."""
+    """Schwab Model Context Protocol server backed by MCPServer."""
 
     def __init__(
         self,
@@ -59,24 +60,30 @@ class SchwabMCPServer:
         enable_technical_tools: bool = True,
         use_json: bool = False,
     ) -> None:
-        result_transform: Callable[[Any], Any] | None = None
         if not use_json:
             try:
                 from toon import encode as toon_encode
             except ImportError as exc:  # pragma: no cover - import-time failure
                 raise RuntimeError(
-                    "python-toon is required for Toon output. "
-                    "Re-run with --json or install the dependency."
+                    "python-toon is required for Toon output. Re-run with --json or install the dependency."
                 ) from exc
 
             def _toon_transform(payload: Any) -> str:
                 if isinstance(payload, str):
                     return payload
-                return toon_encode(payload)
+                return toon_encode(strip_noise(payload))
 
-            result_transform = _toon_transform
+            result_transform: Callable[[Any], Any] | None = _toon_transform
+        else:
 
-        self._server = FastMCP(
+            def _json_strip_transform(payload: Any) -> Any:
+                if isinstance(payload, str):
+                    return payload
+                return strip_noise(payload)
+
+            result_transform = _json_strip_transform
+
+        self._server = MCPServer(
             name=name,
             lifespan=_client_lifespan(client, approval_manager),
         )
@@ -88,17 +95,27 @@ class SchwabMCPServer:
             result_transform=result_transform,
         )
         register_resources(self._server)
+        verify_closed_arguments(self._server)
 
-    async def run(self) -> None:
-        """Run the server using FastMCP's stdio transport."""
-        await self._server.run_stdio_async()
+    async def run(
+        self,
+        transport: str = "stdio",
+        host: str = "127.0.0.1",
+        port: int = 8000,
+    ) -> None:
+        """Run the server over stdio (default) or streamable-http for gateway use."""
+        resolved = transport.strip().lower()
+        if resolved in ("http", "streamable_http", "streamable-http"):
+            await self._server.run_streamable_http_async(host=host, port=port)
+            return
+        if resolved == "stdio":
+            await self._server.run_stdio_async()
+            return
+        raise ValueError(f"Unknown transport {transport!r}; use stdio or streamable-http (or http)")
 
 
-def send_error_response(
-    error_message: str, code: int = 401, details: Optional[dict] = None
-) -> None:
-    """
-    Send a proper MCP error response to stdout and exit.
+def send_error_response(error_message: str, code: int = 401, details: dict | None = None) -> None:
+    """Send a proper MCP error response to stdout and exit.
 
     This function can be used before the server is started to return
     error responses in the proper MCP format.

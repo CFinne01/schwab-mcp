@@ -1,9 +1,12 @@
+"""Trend indicator tools: MACD, ATR, ADX."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+
 from schwab_mcp.context import SchwabContext
 from schwab_mcp.tools._registration import register_tool
 from schwab_mcp.tools.utils import JSONType
@@ -55,7 +58,6 @@ async def macd(
         end=end,
         bars=max(slow_length * 5, slow_length + signal_length + 20),
         points=points,
-        default_points=slow_length,
         extra_metadata={
             "fast_length": fast_length,
             "slow_length": slow_length,
@@ -92,7 +94,6 @@ async def atr(
         end=end,
         bars=compute_window(length, multiplier=4, min_padding=20),
         points=points,
-        default_points=length,
         value_key=f"atr_{length}",
         required_columns=("high", "low", "close"),
         extra_metadata={"length": length},
@@ -127,18 +128,18 @@ async def adx(
         end=end,
         bars=compute_window(length, multiplier=4, min_padding=20),
         points=points,
-        default_points=length,
         required_columns=("high", "low", "close"),
         extra_metadata={"length": length},
     )
 
 
 def register(
-    server: FastMCP,
+    server: MCPServer,
     *,
     allow_write: bool,
     result_transform: Callable[[Any], Any] | None = None,
 ) -> None:
+    """Register trend indicator tools with the MCP server."""
     _ = allow_write
     register_tool(server, macd, result_transform=result_transform)
     register_tool(server, atr, result_transform=result_transform)
